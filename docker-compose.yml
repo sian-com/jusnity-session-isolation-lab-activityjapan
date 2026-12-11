@@ -1,4 +1,4 @@
-name: jusnity-lab-d42-main
+name: jusnity-lab-d42-solution
 
 services:
   db:
@@ -33,7 +33,7 @@ services:
   gateway:
     image: nginx:1.27-alpine
     volumes:
-      # 表示速度の改善として共有キャッシュを有効にした設定（教材用の仮定。gateway/nginx.conf を参照）
+      # 修正済み：キャッシュしてよい公開ページだけを共有キャッシュに保存する（gateway/nginx.conf を参照）
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - app

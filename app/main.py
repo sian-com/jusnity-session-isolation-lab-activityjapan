@@ -1,10 +1,11 @@
 """体験予約デモポータル（教材用・架空データのみ）。
 
-main ブランチは意図的に次の弱点を含む:
-- ログイン後の個人ページ（/mypage, /api/me）に Cache-Control を付けていない
-- マイページ表示のたびにログイン状態を延ばす Set-Cookie を付け直す（共有キャッシュに保存されると別の会員へ渡る）
-- 会員情報の更新はフォームの hidden 値 member_id を信用し、予約の取消・取消依頼・メッセージ送信は予約の持ち主を確かめない
-- 運用担当が login_restricted を TRUE にしても、ログインも既存セッションも止まらない
+solution ブランチの修正（アプリ側）:
+- 応答ヘッダ層：公開ページ以外のすべての応答に Cache-Control: no-store を付ける
+- 認可層：会員情報の更新対象と予約操作の持ち主を、リクエストごとにセッションの会員で決める
+- 事後対応層：login_restricted が TRUE の会員は新規ログインも既存セッションも拒否する
+  （既存セッションの失効と、制限中の会員のセッション作成の拒否は db/init.sql のトリガーでも行う）
+- 追加の対策：セッションの有効期限を DB 側でも確かめる（無操作30分・ログインから最長8時間）
 """
 import hashlib
 import html
@@ -23,9 +24,14 @@ from psycopg.rows import dict_row
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-session-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 SESSION_COOKIE = "lab_sid"
 SESSION_MAX_AGE = 1800
+# 追加の対策：Cookie の Max-Age だけに頼らず、DB 側でもセッションの有効期限を確かめる
+SESSION_IDLE_SECONDS = SESSION_MAX_AGE  # 最後に使ってから失効するまで（Cookie の Max-Age と同じ30分）
+SESSION_ABSOLUTE_SECONDS = 8 * 3600  # 使い続けていても、ログインから8時間で失効させる
+# 共有キャッシュに保存してよい公開ページ（ログイン状態で中身が変わらないもの）
+PUBLIC_CACHEABLE_PATHS = {"/", "/api/plans"}
 
 logger = logging.getLogger("portal_app")
 app = FastAPI(title="Demo Experience Booking Portal", docs_url=None, redoc_url=None, openapi_url=None)
@@ -38,10 +44,33 @@ STATUS_LABELS = {
 }
 
 
+@app.middleware("http")
+async def cache_policy(request: Request, call_next):
+    # 修正（応答ヘッダ層）：公開ページ以外は、ブラウザにも途中のキャッシュにも保存させない
+    response = await call_next(request)
+    if request.method in ("GET", "HEAD") and request.url.path in PUBLIC_CACHEABLE_PATHS:
+        response.headers["Cache-Control"] = "public, max-age=60"
+    else:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
 @app.exception_handler(psycopg.Error)
 async def handle_db_error(_request: Request, exc: psycopg.Error):
     logger.error("database error: sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
     return JSONResponse(status_code=500, content={"detail": "internal_server_error"})
+
+
+@app.exception_handler(Exception)
+async def handle_unexpected_error(_request: Request, exc: Exception):
+    # 想定外の例外は上の http ミドルウェアを通らずに返るため、ここで no-store を付ける
+    logger.error("unexpected error: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "internal_server_error"},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
 
 
 def get_conn() -> psycopg.Connection:
@@ -85,16 +114,22 @@ def current_session(conn: psycopg.Connection, request: Request) -> Optional[dict
     if not token or len(token) > 128:
         return None
     with conn.cursor() as cur:
-        # 弱点（事後対応層）：login_restricted を見ていないため、一時制限したアカウントの既存セッションが使い続けられる
+        # 修正（事後対応層）：一時制限中の会員のセッションは、失効前でも受け付けない
+        # 追加の対策：無操作の時間とログインからの時間を DB 側で確かめ、使えたセッションは最終利用時刻を更新する
         cur.execute(
             """
-            SELECT m.member_id, m.member_code, m.full_name
-            FROM lab_sessions s JOIN lab_members m ON m.member_id = s.member_id
-            WHERE s.token_sha256 = %s AND s.revoked_at IS NULL
+            UPDATE lab_sessions s SET last_seen_at = now()
+            FROM lab_members m
+            WHERE m.member_id = s.member_id
+              AND s.token_sha256 = %s AND s.revoked_at IS NULL AND m.login_restricted = FALSE
+              AND s.last_seen_at > now() - %s * interval '1 second'
+              AND s.created_at > now() - %s * interval '1 second'
+            RETURNING m.member_id, m.member_code, m.full_name
             """,
-            (token_sha256(token),),
+            (token_sha256(token), SESSION_IDLE_SECONDS, SESSION_ABSOLUTE_SECONDS),
         )
         row = cur.fetchone()
+    conn.commit()
     if row:
         row["token"] = token
     return row
@@ -200,14 +235,23 @@ async def login(request: Request):
             member = cur.fetchone()
         if not member:
             return json_response({"detail": "invalid_credentials"}, 401)
-        # 弱点（事後対応層）：login_restricted が TRUE でもログインできてしまう
+        # 修正（事後対応層）：一時制限中の会員はログインさせない（パスワードが正しい場合だけ制限中と伝える）
+        if member["login_restricted"]:
+            return json_response({"detail": "account_restricted"}, 403)
         token = secrets.token_urlsafe(32)
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO lab_sessions (member_id, token_sha256) VALUES (%s, %s)",
-                (member["member_id"], token_sha256(token)),
-            )
-        conn.commit()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO lab_sessions (member_id, token_sha256) VALUES (%s, %s)",
+                    (member["member_id"], token_sha256(token)),
+                )
+            conn.commit()
+        except psycopg.errors.RaiseException as exc:
+            # 修正（事後対応層）：上の確認のあとに制限がかかった場合は、DB のトリガーがセッションの作成を拒否する
+            conn.rollback()
+            if exc.diag.message_primary != "account_restricted":
+                raise
+            return json_response({"detail": "account_restricted"}, 403)
     response = RedirectResponse("/mypage", status_code=303)
     renew_cookie(response, token)
     return response
@@ -264,8 +308,6 @@ def mypage(request: Request):
         "</dl>"
         "<h2>会員情報の変更</h2>"
         "<form method='post' action='/mypage/profile'>"
-        # 弱点（認可層）：更新対象の会員をフォームの hidden 値で渡している
-        f"<input type='hidden' name='member_id' value='{m['member_id']}'>"
         f"<label>氏名 <input name='full_name' value='{html.escape(m['full_name'], quote=True)}'></label> "
         f"<label>電話番号 <input name='phone' value='{html.escape(m['phone'], quote=True)}'></label> "
         f"<label>住所 <input name='address' value='{html.escape(m['address'], quote=True)}'></label> "
@@ -313,9 +355,8 @@ async def update_profile(request: Request):
         values = validate_profile(form)
         if values is None:
             return json_response({"detail": "invalid_profile"}, 400)
-        # 弱点（認可層）：フォームの member_id を信用して更新対象を決めている
-        target_raw = form.get("member_id", "")
-        target_id = int(target_raw) if target_raw.isdigit() else session["member_id"]
+        # 修正（認可層）：更新対象はセッションの会員だけ。フォームに member_id があっても使わない
+        target_id = session["member_id"]
         with conn.cursor() as cur:
             cur.execute(
                 "UPDATE lab_members SET full_name = %s, phone = %s, address = %s WHERE member_id = %s",
@@ -327,10 +368,10 @@ async def update_profile(request: Request):
 
 def find_reservation(conn: psycopg.Connection, reservation_id: int, session: dict) -> Optional[dict]:
     with conn.cursor() as cur:
-        # 弱点（認可層）：予約の持ち主（member_id）がログイン中の会員か確かめていない
+        # 修正（認可層）：ログイン中の会員が持ち主の予約だけを探す。他人の予約は存在しない予約と同じ扱い（404）
         cur.execute(
-            "SELECT reservation_id, reservation_code, member_id, status FROM lab_reservations WHERE reservation_id = %s",
-            (reservation_id,),
+            "SELECT reservation_id, reservation_code, member_id, status FROM lab_reservations WHERE reservation_id = %s AND member_id = %s",
+            (reservation_id, session["member_id"]),
         )
         return cur.fetchone()
 
