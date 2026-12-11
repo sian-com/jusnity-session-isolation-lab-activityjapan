@@ -1,0 +1,48 @@
+name: jusnity-lab-d42-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_portal
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://portal_app:portal_app_demo_pass@db:5432/lab_portal
+    depends_on:
+      db:
+        condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      # 表示速度の改善として共有キャッシュを有効にした設定（教材用の仮定。gateway/nginx.conf を参照）
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - app
+    ports:
+      - "127.0.0.1:${LAB_PORT:-20460}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
